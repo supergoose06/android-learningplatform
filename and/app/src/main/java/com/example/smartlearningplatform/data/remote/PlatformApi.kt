@@ -8,6 +8,11 @@ import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.http.*
 
+data class DiscussionPostRequest(
+    val body: String,
+    val parentId: Long? = null
+)
+
 interface PlatformApi {
     @POST("api/auth/{action}")
     suspend fun authenticate(@Path("action") action: String, @Body credentials: Map<String, String>): ApiResponse<JsonObject>
@@ -69,6 +74,6 @@ interface PlatformApi {
         @Header("Authorization") auth: String,
         @Path("id") id: Long,
         @Path("module") module: Int,
-        @Body input: Map<String, Any>
+        @Body input: DiscussionPostRequest
     ): ApiResponse<Boolean>
 }

@@ -21,8 +21,11 @@ import com.example.learningplatform.data.model.LessonDto
 import com.example.learningplatform.data.model.ProgressRequest
 import com.example.learningplatform.data.remote.NetworkClient
 import kotlinx.coroutines.delay
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 
 @Composable
+@OptIn(UnstableApi::class)
 fun CourseStudyScreen(
     auth: String,
     course: CourseDto,

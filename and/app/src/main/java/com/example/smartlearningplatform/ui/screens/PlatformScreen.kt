@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -25,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.learningplatform.data.model.CourseDto
 import com.example.learningplatform.data.model.LessonDto
+import com.example.learningplatform.data.remote.DiscussionPostRequest
 import com.example.learningplatform.data.remote.NetworkClient
 import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
@@ -39,6 +41,13 @@ import okio.BufferedSink
 import okio.source
 import retrofit2.HttpException
 
+data class TopCourseItem(
+    val id: Long,
+    val title: String,
+    val category: String,
+    val subscribeCount: Int
+)
+
 @Composable
 fun PlatformScreen(modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
@@ -46,16 +55,15 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
     val api = NetworkClient.platform
 
     var session by remember { mutableStateOf<JsonObject?>(null) }
-    var showAuthCard by remember { mutableStateOf(false) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
 
     var courses by remember { mutableStateOf(emptyList<CourseDto>()) }
+    var topSubscribed by remember { mutableStateOf(emptyList<TopCourseItem>()) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("全部") }
     var onlyMyCourses by remember { mutableStateOf(false) }
 
-    // courseId -> "PURCHASE" / "SUBSCRIBE"
     var enrolledMap by remember { mutableStateOf(emptyMap<Long, String>()) }
     var selected by remember { mutableStateOf<CourseDto?>(null) }
     var lessons by remember { mutableStateOf(emptyList<LessonDto>()) }
@@ -65,12 +73,13 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
 
     var title by remember { mutableStateOf("") }
     var moduleIdInput by remember { mutableStateOf("1") }
-    var moduleNameInput by remember { mutableStateOf("第一章 课程导论") }
+    var moduleNameInput by remember { mutableStateOf("第一章 课程导论与核心精讲") }
     var uploadType by remember { mutableStateOf("materials") }
 
     var module by remember { mutableStateOf<Int?>(null) }
     var posts by remember { mutableStateOf(emptyList<JsonObject>()) }
     var replyTo by remember { mutableStateOf<Long?>(null) }
+    var replyTargetUser by remember { mutableStateOf<String?>(null) }
     var discussionText by remember { mutableStateOf("") }
     var materialId by remember { mutableStateOf<Long?>(null) }
 
@@ -96,65 +105,78 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
             } catch (e: HttpException) {
                 message = when (e.code()) {
                     400 -> "请检查输入内容或文件格式"
-                    401 -> "登录失败或会话已过期，请先登录"
+                    401 -> "用户名或密码错误"
                     403 -> "当前账号没有操作权限"
                     409 -> "用户名已存在"
                     else -> "请求失败（HTTP ${e.code()}）"
                 }
             } catch (e: Exception) {
-                message = e.message ?: "操作失败，请重试"
+                message = e.message ?: "连接失败，请检查后端是否已启动"
             } finally {
                 busy = false
             }
         }
     }
 
-    suspend fun loadPublicCourses() {
-        courses = NetworkClient.api.getCourses().data.orEmpty()
+    suspend fun loadTop5() {
+        val array = NetworkClient.api.getTopSubscribed().data
+        val list = mutableListOf<TopCourseItem>()
+        if (array != null) {
+            for (i in 0 until array.size()) {
+                val obj = array.get(i).asJsonObject
+                val id = if (obj.has("id") && !obj.get("id").isJsonNull) obj.get("id").asLong else continue
+                val t = if (obj.has("title") && !obj.get("title").isJsonNull) obj.get("title").asString else ""
+                val cat = if (obj.has("category") && !obj.get("category").isJsonNull) obj.get("category").asString else ""
+                val cnt = if (obj.has("subscribe_count") && !obj.get("subscribe_count").isJsonNull) {
+                    obj.get("subscribe_count").asInt
+                } else {
+                    0
+                }
+                list.add(TopCourseItem(id, t, cat, cnt))
+            }
+        }
+        topSubscribed = list
     }
 
     suspend fun refresh() {
-        loadPublicCourses()
-        if (auth.isNotBlank()) {
-            val array = api.enrollments(auth).data
-            val map = mutableMapOf<Long, String>()
-            if (array != null) {
-                for (i in 0 until array.size()) {
-                    val obj = array.get(i).asJsonObject
-                    map[obj.get("course_id").asLong] = obj.get("mode").asString
-                }
+        if (auth.isBlank()) return
+        courses = NetworkClient.api.getCourses().data.orEmpty()
+        loadTop5()
+        val array = api.enrollments(auth).data
+        val map = mutableMapOf<Long, String>()
+        if (array != null) {
+            for (i in 0 until array.size()) {
+                val obj = array.get(i).asJsonObject
+                map[obj.get("course_id").asLong] = obj.get("mode").asString
             }
-            enrolledMap = map
-            if (admin) {
-                students = api.students(auth).data
-            }
-        } else {
-            enrolledMap = emptyMap()
-            students = null
+        }
+        enrolledMap = map
+        if (admin) {
+            students = api.students(auth).data
         }
     }
 
     suspend fun open(course: CourseDto) {
         selected = course
-        if (auth.isBlank()) {
-            lessons = emptyList()
-            materials = emptyList()
-            showAuthCard = true
-            message = "请先登录或注册学生账号，即可购买/订阅课程、下载资料与观看视频"
-            return
-        }
         if (admin || course.id in enrolledMap) {
             materials = api.materials(auth, course.id).data?.map { it.asJsonObject }.orEmpty()
             lessons = NetworkClient.api.getLessons(auth, course.id).data.orEmpty()
                 .filter { it.video_url.isNotBlank() }
+            val targetModule = lessons.firstOrNull()?.module_id ?: 1
+            module = targetModule
+            posts = runCatching {
+                api.discussion(auth, course.id, targetModule).data?.map { it.asJsonObject }.orEmpty()
+            }.getOrDefault(emptyList())
+            replyTo = null
+            replyTargetUser = null
+            discussionText = ""
         } else {
             materials = emptyList()
             lessons = emptyList()
-        }
-        if (selected?.id != course.id || lessons.none { it.module_id == module }) {
             module = null
             posts = emptyList()
             replyTo = null
+            replyTargetUser = null
             discussionText = ""
         }
     }
@@ -208,16 +230,6 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
         }
     }
 
-    LaunchedEffect(Unit) {
-        run { loadPublicCourses() }
-    }
-
-    LaunchedEffect(auth) {
-        if (auth.isNotBlank()) {
-            run { refresh() }
-        }
-    }
-
     confirmCourse?.let { course ->
         AlertDialog(
             onDismissRequest = { confirmCourse = null },
@@ -230,6 +242,7 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                         api.removeCourse(auth, course.id)
                         selected = null
                         courses = courses.filterNot { it.id == course.id }
+                        loadTop5()
                         message = "课程已下架"
                     }
                 }) { Text("确认下架") }
@@ -266,10 +279,19 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
             ) {
                 TextButton(onClick = { studying = false }) { Text("← 返回课程详情") }
                 Spacer(Modifier.weight(1f))
-                Text(selected!!.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    selected!!.title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall
+                )
             }
             if (message.isNotBlank()) {
-                Text(message, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
+                Text(
+                    message,
+                    Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
             CourseStudyScreen(
                 auth = auth,
@@ -282,63 +304,143 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
         return
     }
 
+    // 未登录：仅展示简洁的登录 / 注册界面
+    if (session == null) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(Color(0xFFF6F8FA))
+                .imePadding()
+                .padding(20.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text(
+                        text = "登录 / 注册",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("用户名") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (busy) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    if (message.isNotBlank()) {
+                        Text(
+                            text = message,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00A86B)),
+                            onClick = {
+                                run {
+                                    session = api.authenticate(
+                                        "login",
+                                        mapOf("username" to username, "password" to password)
+                                    ).data
+                                    password = ""
+                                    refresh()
+                                }
+                            }
+                        ) { Text("登录") }
+                        OutlinedButton(
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                run {
+                                    session = api.authenticate(
+                                        "register",
+                                        mapOf("username" to username, "password" to password)
+                                    ).data
+                                    password = ""
+                                    refresh()
+                                }
+                            }
+                        ) { Text("注册") }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    LaunchedEffect(auth) {
+        if (auth.isNotBlank() && courses.isEmpty()) {
+            run { refresh() }
+        }
+    }
+
     ScrollablePage(
         modifier = modifier.fillMaxSize().background(Color(0xFFF6F8FA)).imePadding(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 顶部品牌 + 账号状态栏（参照 MOOC 顶栏布局）
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "智慧慕课 MOOC",
+                    text = "智慧学习平台",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = Color(0xFF00A86B)
                 )
                 Text(
-                    text = if (session == null) "游客浏览中 · 登录后可购买/订阅与看课"
-                    else "${if (admin) "管理员" else "学生"}：$currentUser",
+                    text = "${if (admin) "管理员" else "学生"}：$currentUser",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (session == null) {
-                Button(
-                    onClick = { showAuthCard = !showAuthCard },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00A86B)),
-                    shape = RoundedCornerShape(20.dp)
-                ) { Text(if (showAuthCard) "收起登录" else "登录 / 注册") }
-            } else {
-                OutlinedButton(
-                    onClick = {
-                        session = null
-                        showAuthCard = false
-                        students = null
-                        selected = null
-                        enrolledMap = emptyMap()
-                        lessons = emptyList()
-                        materials = emptyList()
-                        onlyMyCourses = false
-                        message = "已退出登录"
-                    },
-                    shape = RoundedCornerShape(20.dp)
-                ) { Text("退出") }
-            }
+            OutlinedButton(
+                onClick = {
+                    session = null
+                    students = null
+                    selected = null
+                    courses = emptyList()
+                    topSubscribed = emptyList()
+                    enrolledMap = emptyMap()
+                    lessons = emptyList()
+                    materials = emptyList()
+                    onlyMyCourses = false
+                    selectedCategory = "全部"
+                    searchQuery = ""
+                    replyTo = null
+                    replyTargetUser = null
+                    discussionText = ""
+                    message = ""
+                },
+                shape = RoundedCornerShape(20.dp)
+            ) { Text("退出登录") }
         }
-
-        // 搜索框
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = { Text("搜索课程名称、类别或关键词…") },
-            singleLine = true,
-            shape = RoundedCornerShape(24.dp),
-            modifier = Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(24.dp))
-        )
 
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
 
@@ -352,81 +454,81 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
             }
         }
 
-        // 登录 / 注册面板
-        if (session == null && showAuthCard) {
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("账号登录 / 学生注册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("用户名（3~80字符）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("密码（8~128字符）") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(
-                            enabled = !busy,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00A86B)),
-                            onClick = {
-                                run {
-                                    val res = api.authenticate("login", mapOf("username" to username, "password" to password)).data
-                                    session = res
-                                    password = ""
-                                    showAuthCard = false
-                                    refresh()
-                                    selected?.let { open(it) }
-                                    message = "登录成功"
-                                }
+        val course = selected
+        if (course == null) {
+            if (topSubscribed.isNotEmpty()) {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "🔥 订阅热度 Top 5",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFE65100)
+                        )
+                        topSubscribed.forEachIndexed { index, item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(enabled = !busy) {
+                                        courses.find { it.id == item.id }?.let { target ->
+                                            run { open(target) }
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp, horizontal = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "🔥 ${index + 1}. ${item.title}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (index < 3) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "${item.subscribeCount}人订阅",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFE65100)
+                                )
                             }
-                        ) { Text("登录") }
-                        OutlinedButton(
-                            enabled = !busy,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                run {
-                                    val res = api.authenticate("register", mapOf("username" to username, "password" to password)).data
-                                    session = res
-                                    password = ""
-                                    showAuthCard = false
-                                    refresh()
-                                    selected?.let { open(it) }
-                                    message = "学生账号注册并登录成功"
-                                }
-                            }
-                        ) { Text("注册学生") }
+                        }
                     }
                 }
             }
-        }
 
-        val course = selected
-        if (course == null) {
-            // 顶部快捷导航条
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("搜索课程名称或类别…") },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(24.dp))
+            )
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = !onlyMyCourses,
                     onClick = { onlyMyCourses = false },
                     label = { Text("全部课程 (${courses.size})") }
                 )
-                if (session != null && !admin) {
+                if (!admin) {
                     FilterChip(
                         selected = onlyMyCourses,
-                        onClick = { onlyMyCourses = true },
+                        onClick = {
+                            onlyMyCourses = true
+                            selectedCategory = "全部"
+                            searchQuery = ""
+                        },
                         label = { Text("我的课程 (${enrolledMap.size})") }
                     )
                 }
@@ -437,18 +539,27 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                 )
             }
 
-            // 管理员学生统计卡片
             if (admin && students != null) {
                 Card(
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("平台学生总数：${students?.get("total")?.asInt ?: 0}", fontWeight = FontWeight.Bold)
+                    Column(
+                        Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            "平台学生总数：${students?.get("total")?.asInt ?: 0}",
+                            fontWeight = FontWeight.Bold
+                        )
                         students?.getAsJsonArray("students")?.forEach { element ->
                             val student = element.asJsonObject
-                            Text("${student.get("username").asString}：", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                student.get("username").asString,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
                             student.getAsJsonArray("courses").forEach { item ->
                                 val row = item.asJsonObject
                                 val modeText = if (row.get("mode").asString == "PURCHASE") "已购买" else "已订阅"
@@ -463,23 +574,24 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                 }
             }
 
-            // 左侧分类栏 + 右侧 Banner 卡片（参照 MOOC 首屏布局）
             val categories = remember(courses) {
                 listOf("全部") + courses.map { it.category }.distinct()
             }
             Row(
-                modifier = Modifier.fillMaxWidth().height(210.dp),
+                modifier = Modifier.fillMaxWidth().height(230.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 左侧分类导航
                 Card(
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
-                    modifier = Modifier.width(118.dp).fillMaxHeight()
+                    modifier = Modifier.width(124.dp).fillMaxHeight()
                 ) {
                     Column(
-                        modifier = Modifier.fillMaxSize().padding(8.dp),
-                        verticalArrangement = Arrangement.SpaceEvenly
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         categories.forEach { cat ->
                             val active = selectedCategory == cat
@@ -488,7 +600,10 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (active) Color(0xFFE6F7F0) else Color.Transparent)
-                                    .clickable { selectedCategory = cat }
+                                    .clickable {
+                                        onlyMyCourses = false
+                                        selectedCategory = cat
+                                    }
                                     .padding(horizontal = 8.dp, vertical = 6.dp)
                             ) {
                                 Text(
@@ -504,20 +619,13 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                     }
                 }
 
-                // 右侧 Banner 占位图卡片
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(Color(0xFF00B87C), Color(0xFF0088CC))
-                            )
-                        )
-                        .clickable {
-                            courses.firstOrNull()?.let { run { open(it) } }
-                        }
+                        .background(Brush.linearGradient(listOf(Color(0xFF00B87C), Color(0xFF0088CC))))
+                        .clickable { courses.firstOrNull()?.let { run { open(it) } } }
                         .padding(16.dp)
                 ) {
                     Column(
@@ -529,33 +637,32 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
-                                "精选课程 · 随时学习",
+                                "多学科课程 · 共 ${courses.size} 门",
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelSmall,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                         Text(
-                            "系统化课程与实战资料",
+                            "智慧学习平台",
                             color = Color.White,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            "支持购买或订阅加入，在线观看视频并下载配套资料",
-                            color = Color.White.copy(alpha = 0.9f),
+                            "涵盖计算机、外语、思政、考研、考公等方向，支持购买或订阅学习",
+                            color = Color.White.copy(alpha = 0.92f),
                             style = MaterialTheme.typography.bodySmall,
-                            maxLines = 2
+                            maxLines = 3
                         )
                     }
                 }
             }
 
-            // 筛选后的课程列表
             val filtered = remember(courses, selectedCategory, searchQuery, onlyMyCourses, enrolledMap) {
                 courses.filter { c ->
-                    val catOk = selectedCategory == "全部" || c.category == selectedCategory
                     val q = searchQuery.trim()
+                    val catOk = (onlyMyCourses && q.isEmpty()) || selectedCategory == "全部" || c.category == selectedCategory
                     val searchOk = q.isEmpty() || c.title.contains(q, true) ||
                             c.category.contains(q, true) || (c.description?.contains(q, true) == true)
                     val mineOk = !onlyMyCourses || (c.id in enrolledMap)
@@ -564,12 +671,11 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
             }
 
             Text(
-                text = if (onlyMyCourses) "我的课程（${filtered.size}）" else "编辑推荐 · 全部课程（${filtered.size}）",
+                text = if (onlyMyCourses) "我的课程（${filtered.size}）" else "${selectedCategory}课程（${filtered.size}）",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
 
-            // 双列封面卡片网格（参照 MOOC“编辑推荐”卡片排布，封面用渐变占位图）
             val palette = listOf(
                 listOf(Color(0xFF2B5876), Color(0xFF4E4376)),
                 listOf(Color(0xFF11998E), Color(0xFF38EF7D)),
@@ -594,7 +700,6 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                                 .clickable(enabled = !busy) { run { open(item) } }
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                // 课程封面占位图
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -670,17 +775,19 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                 }
             }
         } else {
-            // 课程详情页
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(enabled = !busy, onClick = {
                     selected = null
                     lessons = emptyList()
                     materials = emptyList()
+                    replyTo = null
+                    replyTargetUser = null
+                    discussionText = ""
                 }) { Text("← 返回课程列表") }
             }
 
             val joinedMode = enrolledMap[course.id]
-            val canAccessContent = admin || (session != null && joinedMode != null)
+            val canAccessContent = admin || joinedMode != null
 
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -712,7 +819,11 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                     }
 
                     course.description?.let {
-                        Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
 
                     if (admin) {
@@ -724,22 +835,19 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                     if (!canAccessContent) {
                         HorizontalDivider()
                         Text(
-                            text = if (session == null) "请先登录后再购买或订阅本课程"
-                            else "当前尚未加入该课程，购买或订阅后即可查看学习资料与在线观看视频",
+                            text = "尚未加入该课程，购买或订阅后即可查看学习资料、在线观看视频与参与讨论",
                             style = MaterialTheme.typography.bodyMedium
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Button(
                                 enabled = !busy,
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00A86B)),
                                 onClick = {
                                     run {
-                                        if (session == null) {
-                                            showAuthCard = true
-                                            message = "请先登录学生账号"
-                                            return@run
-                                        }
                                         api.enroll(auth, course.id, mapOf("mode" to "PURCHASE"))
                                         refresh()
                                         open(course)
@@ -753,11 +861,6 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     run {
-                                        if (session == null) {
-                                            showAuthCard = true
-                                            message = "请先登录学生账号"
-                                            return@run
-                                        }
                                         api.enroll(auth, course.id, mapOf("mode" to "SUBSCRIBE"))
                                         refresh()
                                         open(course)
@@ -792,16 +895,26 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
             }
 
             if (canAccessContent) {
-                // 学习资料区
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("学习资料", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Column(
+                        Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "学习资料",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
                         if (materials.isEmpty()) {
-                            Text("暂无学习资料", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "暂无学习资料",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         } else {
                             materials.forEach { item ->
                                 OutlinedButton(
@@ -817,17 +930,27 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                     }
                 }
 
-                // 模块讨论区
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("课程讨论区", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Column(
+                        Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            "课程讨论区",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
                         val distinctModules = lessons.distinctBy { it.module_id }
                         if (distinctModules.isEmpty()) {
-                            Text("当前暂无已发布视频的讨论模块", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "当前暂无讨论模块",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         } else {
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -838,11 +961,16 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                                         selected = module == lesson.module_id,
                                         onClick = {
                                             run {
-                                                posts = api.discussion(auth, course.id, lesson.module_id).data
-                                                    ?.map { it.asJsonObject }.orEmpty()
-                                                module = lesson.module_id
-                                                replyTo = null
-                                                discussionText = ""
+                                                try {
+                                                    val res = api.discussion(auth, course.id, lesson.module_id)
+                                                    posts = res.data?.map { it.asJsonObject }.orEmpty()
+                                                    module = lesson.module_id
+                                                    replyTo = null
+                                                    replyTargetUser = null
+                                                    discussionText = ""
+                                                } catch (e: Exception) {
+                                                    message = e.message ?: "加载模块讨论失败"
+                                                }
                                             }
                                         },
                                         label = { Text(lesson.module_name) }
@@ -852,124 +980,274 @@ fun PlatformScreen(modifier: Modifier = Modifier) {
                         }
 
                         module?.let { moduleId ->
-                            val threads = posts.groupBy { it.get("parent_id")?.takeUnless { id -> id.isJsonNull }?.asLong }
-                            threads[null].orEmpty().forEach { post ->
+                            val postMap = posts.associateBy { it.get("id").asLong }
+                            val directChildren = posts.groupBy {
+                                it.get("parent_id")?.takeUnless { id -> id.isJsonNull }?.asLong
+                            }
+
+                            fun findRootPostId(postId: Long): Long {
+                                var currId = postId
+                                val visited = mutableSetOf<Long>()
+                                while (visited.add(currId)) {
+                                    val parentId = postMap[currId]
+                                        ?.get("parent_id")
+                                        ?.takeUnless { it.isJsonNull }
+                                        ?.asLong
+                                        ?: return currId
+                                    currId = parentId
+                                }
+                                return currId
+                            }
+
+                            val topPosts = directChildren[null].orEmpty()
+                            val repliesByRoot = posts
+                                .filter { post ->
+                                    post.get("parent_id")?.takeUnless { it.isJsonNull }?.asLong != null
+                                }
+                                .groupBy { post -> findRootPostId(post.get("id").asLong) }
+
+                            if (topPosts.isEmpty()) {
+                                Text(
+                                    text = "该模块还没有提问，快来发起第一个问题吧",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            topPosts.forEach { post ->
                                 val id = post.get("id").asLong
+                                val author = post.get("username")?.takeUnless { it.isJsonNull }?.asString ?: "同学"
+                                val bodyText = post.get("body")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+                                val threadReplies = repliesByRoot[id].orEmpty()
+
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .background(Color(0xFFF6F8FA), RoundedCornerShape(10.dp))
                                         .padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text("${post.get("username").asString}：${post.get("body").asString}", style = MaterialTheme.typography.bodyMedium)
-                                    TextButton(enabled = !busy, contentPadding = PaddingValues(0.dp), onClick = { replyTo = id }) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "问题 · $author",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF00A86B)
+                                        )
+                                        Text(
+                                            text = "${threadReplies.size} 条回复",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+
+                                    Text(text = bodyText, style = MaterialTheme.typography.bodyMedium)
+
+                                    TextButton(
+                                        enabled = !busy,
+                                        contentPadding = PaddingValues(0.dp),
+                                        onClick = {
+                                            replyTo = id
+                                            replyTargetUser = author
+                                        }
+                                    ) {
                                         Text("回复", style = MaterialTheme.typography.labelSmall)
                                     }
-                                    threads[id].orEmpty().forEach { reply ->
-                                        Text(
-                                            "↳ ${reply.get("username").asString}：${reply.get("body").asString}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(start = 12.dp)
-                                        )
+
+                                    threadReplies.forEach { reply ->
+                                        val replyId = reply.get("id")?.takeUnless { it.isJsonNull }?.asLong ?: id
+                                        val parentId = reply.get("parent_id")?.takeUnless { it.isJsonNull }?.asLong
+                                        val parentAuthor = parentId?.let { pId ->
+                                            postMap[pId]?.get("username")?.takeUnless { it.isJsonNull }?.asString
+                                        }
+                                        val replyAuthor = reply.get("username")?.takeUnless { it.isJsonNull }?.asString ?: "同学"
+                                        val replyBody = reply.get("body")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+                                        val displayText = if (parentId != null && parentId != id && !parentAuthor.isNullOrBlank()) {
+                                            "↳ $replyAuthor 回复 @$parentAuthor：$replyBody"
+                                        } else {
+                                            "↳ $replyAuthor：$replyBody"
+                                        }
+
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 12.dp)
+                                                .background(Color.White, RoundedCornerShape(8.dp))
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = displayText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            TextButton(
+                                                enabled = !busy,
+                                                contentPadding = PaddingValues(0.dp),
+                                                onClick = {
+                                                    replyTo = replyId
+                                                    replyTargetUser = replyAuthor
+                                                }
+                                            ) {
+                                                Text("回复 @$replyAuthor", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
                                     }
                                 }
                             }
+
+                            if (replyTo != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "正在回复 ${replyTargetUser ?: "该条内容"}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    TextButton(
+                                        contentPadding = PaddingValues(0.dp),
+                                        onClick = {
+                                            replyTo = null
+                                            replyTargetUser = null
+                                        }
+                                    ) {
+                                        Text("取消回复", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+
                             OutlinedTextField(
                                 value = discussionText,
                                 onValueChange = { discussionText = it },
                                 modifier = Modifier.fillMaxWidth(),
-                                label = { Text(if (replyTo == null) "发表讨论或提问" else "回复问题") }
+                                label = { Text(if (replyTo == null) "发表评论或提问" else "回复 ${replyTargetUser ?: "问题"}") }
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     enabled = !busy && discussionText.isNotBlank(),
                                     onClick = {
                                         run {
-                                            val input = mutableMapOf<String, Any>("body" to discussionText)
-                                            replyTo?.let { input["parentId"] = it }
-                                            api.post(auth, course.id, moduleId, input)
-                                            posts = api.discussion(auth, course.id, moduleId).data?.map { it.asJsonObject }.orEmpty()
-                                            discussionText = ""
-                                            replyTo = null
+                                            try {
+                                                api.post(
+                                                    auth = auth,
+                                                    id = course.id,
+                                                    module = moduleId,
+                                                    input = DiscussionPostRequest(
+                                                        body = discussionText.trim(),
+                                                        parentId = replyTo
+                                                    )
+                                                )
+                                                val res = api.discussion(auth, course.id, moduleId)
+                                                posts = res.data?.map { it.asJsonObject }.orEmpty()
+                                                discussionText = ""
+                                                replyTo = null
+                                                replyTargetUser = null
+                                            } catch (e: Exception) {
+                                                message = e.message ?: "发布失败，请稍后重试"
+                                            }
                                         }
                                     }
-                                ) { Text("发布") }
+                                ) { Text(if (replyTo == null) "发布" else "回复") }
                                 if (replyTo != null) {
-                                    TextButton(onClick = { replyTo = null }) { Text("取消回复") }
+                                    TextButton(onClick = {
+                                        replyTo = null
+                                        replyTargetUser = null
+                                    }) { Text("取消回复") }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // 管理员本地上传视频/资料与课时管理
-            if (admin) {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("管理员内容管理（本地上传）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        OutlinedTextField(
-                            value = title,
-                            onValueChange = { title = it },
-                            label = { Text("文件标题或课时新标题") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = moduleIdInput,
-                                onValueChange = { moduleIdInput = it },
-                                label = { Text("模块编号") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
+                if (admin) {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "管理员内容管理（本地上传）",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
                             )
                             OutlinedTextField(
-                                value = moduleNameInput,
-                                onValueChange = { moduleNameInput = it },
-                                label = { Text("模块名称") },
+                                value = title,
+                                onValueChange = { title = it },
+                                label = { Text("文件标题或课时新标题") },
                                 singleLine = true,
-                                modifier = Modifier.weight(2f)
+                                modifier = Modifier.fillMaxWidth()
                             )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            Button(
-                                enabled = !busy && title.isNotBlank(),
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    uploadType = "upload-video"
-                                    pickFile.launch("video/mp4")
-                                }
-                            ) { Text("上传 MP4 视频") }
-                            OutlinedButton(
-                                enabled = !busy && title.isNotBlank(),
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    uploadType = "materials"
-                                    pickFile.launch("*/*")
-                                }
-                            ) { Text("上传学习资料") }
-                        }
-
-                        lessons.forEach { lesson ->
-                            HorizontalDivider()
-                            Text("${lesson.module_name} · ${lesson.title}", style = MaterialTheme.typography.bodyMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton(enabled = !busy && title.isNotBlank(), onClick = {
-                                    run {
-                                        api.rename(auth, lesson.id, mapOf("title" to title))
-                                        open(course)
-                                        message = "课时标题已更新"
+                                OutlinedTextField(
+                                    value = moduleIdInput,
+                                    onValueChange = { moduleIdInput = it },
+                                    label = { Text("模块编号") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = moduleNameInput,
+                                    onValueChange = { moduleNameInput = it },
+                                    label = { Text("模块名称") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(2f)
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    enabled = !busy && title.isNotBlank(),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        uploadType = "upload-video"
+                                        pickFile.launch("video/mp4")
                                     }
-                                }) { Text("改标题") }
-                                TextButton(enabled = !busy && lesson.video_url.isNotBlank(), onClick = {
-                                    confirmVideo = lesson
-                                }) { Text("删视频", color = MaterialTheme.colorScheme.error) }
+                                ) { Text("上传 MP4 视频") }
+                                OutlinedButton(
+                                    enabled = !busy && title.isNotBlank(),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        uploadType = "materials"
+                                        pickFile.launch("*/*")
+                                    }
+                                ) { Text("上传学习资料") }
+                            }
+
+                            lessons.forEach { lesson ->
+                                HorizontalDivider()
+                                Text(
+                                    "${lesson.module_name} · ${lesson.title}",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        enabled = !busy && title.isNotBlank(),
+                                        onClick = {
+                                            run {
+                                                api.rename(auth, lesson.id, mapOf("title" to title))
+                                                open(course)
+                                                message = "课时标题已更新"
+                                            }
+                                        }
+                                    ) { Text("改标题") }
+                                    TextButton(
+                                        enabled = !busy && lesson.video_url.isNotBlank(),
+                                        onClick = { confirmVideo = lesson }
+                                    ) { Text("删视频", color = MaterialTheme.colorScheme.error) }
+                                }
                             }
                         }
                     }

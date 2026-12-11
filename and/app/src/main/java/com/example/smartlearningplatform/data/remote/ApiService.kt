@@ -11,13 +11,16 @@ import retrofit2.http.Header
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Path
-
+import com.google.gson.JsonArray
 interface ApiService {
     @GET("api/courses")
     suspend fun getCourses(): ApiResponse<List<CourseDto>>
 
     @GET("api/courses/{courseId}/lessons")
     suspend fun getLessons(@Header("Authorization") auth: String, @Path("courseId") courseId: Long): ApiResponse<List<LessonDto>>
+
+    @GET("api/courses/top-subscribed")
+    suspend fun getTopSubscribed(): ApiResponse<JsonArray>
 
     @POST("api/progress")
     suspend fun reportProgress(@Header("Authorization") auth: String, @Body req: ProgressRequest): ApiResponse<Any>
@@ -33,6 +36,7 @@ object NetworkClient {
         Retrofit.Builder()
             .baseUrl(BASE_URL)
             .addConverterFactory(GsonConverterFactory.create())
-            .build()
+            .build()
+
     }
 }
